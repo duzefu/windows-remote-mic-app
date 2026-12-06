@@ -183,6 +183,13 @@ class VoiceReceiver:
         # copy counters or a timer. Activity during discovery also counts.
         self._last_activity = max(self._last_activity, stamp)
 
+    def reconnected(self, stamp):
+        # A fresh link is a fresh wake-up attempt: the remote sleeping before
+        # the app started must not cost the whole session's retry budget.
+        self._last_activity = max(self._last_activity, stamp)
+        self._open_attempts = 0
+        self._open_retryable = False
+
     def retry_ready(self):
         # Called only after open() and its cleanup have settled. Keep all attempts
         # on the existing worker loop, so input/stop/peer checks remain responsive.

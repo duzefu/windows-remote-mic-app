@@ -754,6 +754,109 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(watcher.stop.call_count, 2 if step == 'watcher_stop' else 1)
                 self.assertEqual(rows[-1]['outcome'], 'history_failed')
 
+    async def test_radio_loss_or_disconnect_skips_remote_unsubscribe_but_keeps_local_cleanup_strict(self):
+        for case in ('radio_lost', 'disconnected', 'radio_lost_mid_write', 'radio_lost_local_failure'):
+            with self.subTest(case=case):
+                voice = service()
+                target = self.target(lambda _: SimpleNamespace(status=0, services=[voice]))
+                await target.open_voice(direct=True)
+                held, native = target.voice_session, target.device
+                for char in voice.chars[1:]:
+                    char.write_client_characteristic_configuration_descriptor_async.reset_mock()
+                if case == 'radio_lost':
+                    target.changed.set()
+                elif case == 'disconnected':
+                    target.device.connection_status = 0
+                elif case == 'radio_lost_mid_write':
+                    def drop_radio(_):
+                        target.changed.set()
+                        err = OSError('E_UNEXPECTED')
+                        err.winerror = -2147418113
+                        raise err
+                    voice.chars[1].write_client_characteristic_configuration_descriptor_async.side_effect = drop_radio
+                else:
+                    target.changed.set()
+                    voice.close.side_effect = OSError('PRIVATE')
+                if case == 'radio_lost_local_failure':
+                    with self.assertRaisesRegex(PipeError, 'cleanup_failed'):
+                        await target.close_voice()
+                    self.assertTrue(target._voice_cleanup_failed)
+                    self.assertEqual(target._voice_services, [voice])
+                else:
+                    await target.close_voice()
+                    target.close()
+                    self.assertFalse(target._voice_cleanup_failed)
+                    self.assertEqual(target._voice_services, [])
+                    self.assertIsNone(target.voice_session)
+                    self.assertIsNone(target.device)
+                    voice.close.assert_called_once()
+                    held.close.assert_called_once()
+                    native.close.assert_called_once()
+                for char in voice.chars[1:]:
+                    char.remove_value_changed.assert_called_once()
+                if case in ('radio_lost', 'disconnected', 'radio_lost_local_failure'):
+                    for char in voice.chars[1:]:
+                        char.write_client_characteristic_configuration_descriptor_async.assert_not_called()
+                else:
+                    voice.chars[1].write_client_characteristic_configuration_descriptor_async.assert_called_once()
+                    voice.chars[2].write_client_characteristic_configuration_descriptor_async.assert_not_called()
+
+    async def test_keep_alive_caches_closes_and_recovers_on_error(self):
+        def battery_service(read_side_effect):
+            char = SimpleNamespace(
+                uuid=uuid.UUID(device.BATTERY_LEVEL_UUID),
+                read_value_with_cache_mode_async=mock.AsyncMock(side_effect=read_side_effect),
+            )
+            return SimpleNamespace(
+                close=mock.Mock(),
+                char=char,
+                get_characteristics_with_cache_mode_async=mock.AsyncMock(
+                    return_value=SimpleNamespace(status=0, characteristics=[char])),
+            )
+
+        svc1 = battery_service([SimpleNamespace(status=0), SimpleNamespace(status=0), SimpleNamespace(status=1)])
+        svc2 = battery_service([SimpleNamespace(status=0)])
+        extra_a, extra_b = SimpleNamespace(close=mock.Mock()), SimpleNamespace(close=mock.Mock())
+        responses = iter([
+            SimpleNamespace(status=0, services=[svc1]),
+            SimpleNamespace(status=0, services=[extra_a, extra_b]),
+            SimpleNamespace(status=0, services=[svc2]),
+        ])
+        target = self.target(lambda _: SimpleNamespace(status=0, services=[]))
+        target.device.get_gatt_services_for_uuid_with_cache_mode_async = mock.AsyncMock(
+            side_effect=lambda *_: next(responses))
+
+        self.assertTrue(await target.keep_alive())
+        self.assertTrue(await target.keep_alive())
+        self.assertEqual(target.device.get_gatt_services_for_uuid_with_cache_mode_async.call_count, 1)
+        svc1.close.assert_not_called()
+
+        # Non-zero status closes the cached GATT service so next call rediscovers.
+        self.assertFalse(await target.keep_alive())
+        svc1.close.assert_called_once()
+        self.assertIsNone(target._keep_alive_service)
+
+        # Multiple returned services must all be closed cleanly.
+        self.assertFalse(await target.keep_alive())
+        extra_a.close.assert_called_once()
+        extra_b.close.assert_called_once()
+
+        # Rediscover succeeds and device.close() releases the cached battery service.
+        self.assertTrue(await target.keep_alive())
+        target.close()
+        svc2.close.assert_called_once()
+        self.assertIsNone(target._keep_alive_service)
+
+    async def test_connection_status_edge_sets_and_clears_reconnect(self):
+        target = self.target(lambda _: SimpleNamespace(status=0, services=[]))
+        target.device.connection_status = 0
+        target._on_connection_status()
+        self.assertFalse(target.take_reconnect())
+        target.device.connection_status = 1
+        target._on_connection_status()
+        self.assertTrue(target.take_reconnect())
+        self.assertFalse(target.take_reconnect())
+
 
 class WakeRetryTests(unittest.IsolatedAsyncioTestCase):
     async def test_retry_allows_timer_or_fresh_press_only_for_clean_transient_failure(self):
@@ -773,6 +876,21 @@ class WakeRetryTests(unittest.IsolatedAsyncioTestCase):
         target.voice_retryable = True
         receiver.stop()
         self.assertFalse(receiver.retry_ready())
+
+    async def test_reconnected_resets_exhausted_retry_budget(self):
+        target = SimpleNamespace(open_voice=mock.AsyncMock(side_effect=TimeoutError),
+                                 voice_retryable=True, voice_attributes={})
+        with mock.patch.object(adapter.config, "load_config", return_value={}):
+            receiver = adapter.VoiceReceiver(target, lambda *args: None, direct_notifications=True)
+        for _ in range(5):
+            await receiver.open()
+        receiver.note_activity(time.monotonic())
+        self.assertFalse(receiver.retry_ready())
+        receiver.reconnected(time.monotonic())
+        self.assertEqual(receiver._open_attempts, 0)
+        await receiver.open()
+        receiver.note_activity(time.monotonic())
+        self.assertTrue(receiver.retry_ready())
 
     async def test_worker_delivers_buttons_and_bounded_retries_then_stops_or_cancels(self):
         for outcome in ("ready", "failed", "cancel", "auto_ready", "auto_exhausted", "last_ready", "stop_wait"):

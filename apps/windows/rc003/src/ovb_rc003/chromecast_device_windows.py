@@ -10,6 +10,7 @@ import time
 import uuid
 
 from . import raw_input_windows, remote_selection
+from .battery_monitor_winrt import BATTERY_LEVEL_UUID, BATTERY_SERVICE_UUID
 from .chromecast_pipe_windows import PipeError
 from .receiver_startup_errors import DeviceOpenLog
 from .chromecast_cleanup import PendingCleanup, finish_cleanup
@@ -125,6 +126,85 @@ class SelectedDevice:
         self._cleanup_first = None
         self._cleanup_emitted = self._cleanup_omitted = 0
         self._cleanup_fault_sent = False
+        self._reconnect = threading.Event()
+        self._status_token = None
+        self._keep_alive_service = None
+        self._keep_alive_char = None
+
+    def _on_connection_status(self, *_):
+        # Runs on a WinRT thread. Only record the edge; the worker loop decides
+        # what to reopen so it stays the single owner of the voice session.
+        try:
+            from winrt.windows.devices.bluetooth import BluetoothConnectionStatus
+            if (self.device is not None
+                    and self.device.connection_status == BluetoothConnectionStatus.CONNECTED):
+                self._reconnect.set()
+        except Exception:
+            pass
+
+    def take_reconnect(self):
+        if self._reconnect.is_set():
+            self._reconnect.clear()
+            return True
+        return False
+
+    def _close_keep_alive(self):
+        service = self._keep_alive_service
+        self._keep_alive_service = None
+        self._keep_alive_char = None
+        if service is not None:
+            try:
+                service.close()
+            except Exception:
+                pass
+
+    async def keep_alive(self):
+        """Read the battery level so an idle remote does not drop its link."""
+        from winrt.windows.devices.bluetooth import BluetoothCacheMode, BluetoothConnectionStatus
+        if (self.device is None or self.changed.is_set()
+                or self.device.connection_status != BluetoothConnectionStatus.CONNECTED):
+            self._close_keep_alive()
+            return False
+        services = []
+        try:
+            if self._keep_alive_char is None:
+                result = await asyncio.wait_for(
+                    self.device.get_gatt_services_for_uuid_with_cache_mode_async(
+                        uuid.UUID(BATTERY_SERVICE_UUID), BluetoothCacheMode.CACHED), 3)
+                services = list(result.services) if int(result.status) == 0 else []
+                if len(services) != 1:
+                    return False
+                self._keep_alive_service = services[0]
+                services = []
+                found = await asyncio.wait_for(
+                    self._keep_alive_service.get_characteristics_with_cache_mode_async(
+                        BluetoothCacheMode.CACHED), 3)
+                if int(found.status) != 0:
+                    self._close_keep_alive()
+                    return False
+                self._keep_alive_char = next(
+                    (item for item in found.characteristics
+                     if str(item.uuid).casefold() == BATTERY_LEVEL_UUID), None)
+                if self._keep_alive_char is None:
+                    self._close_keep_alive()
+                    return False
+            result = await asyncio.wait_for(
+                self._keep_alive_char.read_value_with_cache_mode_async(
+                    BluetoothCacheMode.UNCACHED), 3)
+            if int(result.status) != 0:
+                self._close_keep_alive()
+                return False
+            return True
+        except Exception:
+            # A reconnect replaces the GATT session; rediscover next time.
+            self._close_keep_alive()
+            return False
+        finally:
+            for extra in services:
+                try:
+                    extra.close()
+                except Exception:
+                    pass
 
     @staticmethod
     def _cleanup_handle(resource):
@@ -289,6 +369,13 @@ class SelectedDevice:
             with journal.operation("ble_validate", returned_none=int(self.device is None)):
                 if self.device is None or journal.call("ble_id_read", lambda: self.device.device_id) != journal.call("paired_id_read", lambda: selected[0].id):
                     raise PipeError("source_unconfirmed")
+            try:
+                # A wake-up press reconnects the link; record that edge so the
+                # worker can reopen the voice channel without waiting for a key.
+                self._status_token = self.device.add_connection_status_changed(
+                    self._on_connection_status)
+            except Exception:
+                self._status_token = None
             if self.changed.is_set():
                 raise PipeError("radio_ambiguous")
 
@@ -595,13 +682,16 @@ class SelectedDevice:
                     characteristic.remove_value_changed(token)
             except Exception:
                 failed = True
+        remote_unavailable = lambda: self.changed.is_set() or self._connection_status() == 0
         try:
-            if subscribed:
+            if subscribed and not remote_unavailable():
                 with self._cleanup_operation("subscription_api"):
                     from winrt.windows.devices.bluetooth.genericattributeprofile import (
                         GattClientCharacteristicConfigurationDescriptorValue as CccdValue,
                     )
                 for characteristic in subscribed:
+                    if remote_unavailable():
+                        break
                     try:
                         with self._cleanup_operation("subscription_disable", handle=self._cleanup_handle(characteristic)) as evidence:
                             task = asyncio.ensure_future(
@@ -612,12 +702,13 @@ class SelectedDevice:
                                 self._voice_cleanup_pending = task
                                 raise
                             evidence["status"] = int(status)
-                        if int(status) != 0:
+                        if int(status) != 0 and not remote_unavailable():
                             failed = True
                     except Exception:
-                        failed = True
-                        if self.cleanup_pending:
-                            break  # No more native calls under an unsettled write.
+                        if self.cleanup_pending or not remote_unavailable():
+                            failed = True
+                        if self.cleanup_pending or remote_unavailable():
+                            break  # No more native calls under an unsettled write or lost radio/link.
         except asyncio.CancelledError:
             failed = True
             raise
@@ -739,6 +830,13 @@ class SelectedDevice:
                 if self._watcher_stop_requested and not self.tokens:
                     self.watcher = None
             if self.device:
+                if self._status_token is not None:
+                    try:
+                        self.device.remove_connection_status_changed(self._status_token)
+                    except Exception:
+                        pass  # Closing the device releases the handler as well.
+                    self._status_token = None
+                self._close_keep_alive()
                 try:
                     with self._cleanup_operation("device_close"):
                         self.device.close()

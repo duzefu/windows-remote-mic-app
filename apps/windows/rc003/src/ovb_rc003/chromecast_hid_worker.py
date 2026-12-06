@@ -5,6 +5,7 @@ The legacy BTHPORT trace is never a readiness gate or an input source here.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import time
 
@@ -18,6 +19,10 @@ from .chromecast_observation import Observation
 from .chromecast_cleanup import PendingCleanup, RetireWorker, finish_cleanup
 from .chromecast_pipe_windows import PipeError, inspect_peer, verify_peer
 from .receiver_startup_errors import WORK_DIRECTORY_FAILED
+
+# The remote disconnects itself after a few idle minutes. One GATT read inside
+# this window keeps the link up so the press that wakes it is not lost.
+KEEP_ALIVE_SECONDS = 45
 
 
 def _selected(entity):
@@ -78,6 +83,7 @@ async def _receive_once(identity, parent, pipe, recovery):
     recovery["commands"] = commands
     lease = ParentLease(time.monotonic())
     device = tap = receiver = voice = voice_open = initialize = tap_start = None
+    keep_alive_task = None
     announced = False
     source_ready = asyncio.Event()
     cleanup_ok = True
@@ -162,6 +168,8 @@ async def _receive_once(identity, parent, pipe, recovery):
         initialize = asyncio.create_task(device.open(require_input=False))
         deadline = time.monotonic() + 20
         last_peer = 0.0
+        keep_alive_task = None
+        next_keep_alive = time.monotonic() + KEEP_ALIVE_SECONDS
         while True:
             now = time.monotonic()
             if not lease.alive(now):
@@ -283,7 +291,11 @@ async def _receive_once(identity, parent, pipe, recovery):
                 for edge in edges:
                     pipe.write(events.encode_edge(edge))
                     observation.count("hid_edges")
-                if voice is not None and value[0] and not receiver.stopped:
+                if voice is not None and not receiver.stopped:
+                    # Any report proves the remote is awake. The voice key's own
+                    # report must also reopen a voice channel lost while asleep;
+                    # waiting for a D-pad press first left the mic dead until the
+                    # user gave up and pressed another key.
                     voice.note_activity(stamp)
             if not announced and now > deadline:
                 observation.hid_startup(startup_record("wait_ready", "failed", started=deadline - 5,
@@ -296,10 +308,30 @@ async def _receive_once(identity, parent, pipe, recovery):
                     voice.notification(attribute, value, stamp)
                 if voice_open.done():
                     await voice_open
-                    if voice.retry_ready():
-                        voice_open = asyncio.create_task(voice.open())
-                    else:
-                        await voice.tick()
+                    take_reconnect = getattr(device, "take_reconnect", None)
+                    if take_reconnect is not None and take_reconnect() is True:
+                        # A fresh link gets a fresh retry budget. Without this the
+                        # startup attempts stayed spent forever and the voice
+                        # channel never reopened after the remote woke up.
+                        voice.reconnected(time.monotonic())
+                        if not voice.available:
+                            voice_open = asyncio.create_task(voice.open())
+                    if voice_open.done():
+                        if voice.retry_ready():
+                            voice_open = asyncio.create_task(voice.open())
+                        else:
+                            await voice.tick()
+            keep_alive = getattr(device, "keep_alive", None)
+            if (announced and now >= next_keep_alive and callable(keep_alive)
+                    and (keep_alive_task is None or keep_alive_task.done())):
+                # An idle remote drops its own BLE link after a few minutes and
+                # eats the press that wakes it. One cheap GATT read keeps the
+                # link alive while nothing is being recorded.
+                next_keep_alive = now + KEEP_ALIVE_SECONDS
+                if voice is None or getattr(getattr(voice, "gate", None), "state", "idle") == "idle":
+                    result = keep_alive()
+                    if inspect.isawaitable(result):
+                        keep_alive_task = asyncio.ensure_future(result)
             observation.flush()
             await asyncio.sleep(.05)
         cleanup_ok = True
@@ -319,6 +351,8 @@ async def _receive_once(identity, parent, pipe, recovery):
         if not announced and voice_open is not None and not voice_open.done():
             # Do not keep preparing voice while the aborted input startup settles.
             voice_open.cancel()
+        if keep_alive_task is not None and not keep_alive_task.done():
+            keep_alive_task.cancel()
         if initialize is not None:
             stage = "initialize_cancel"
             diagnostic("begin", reason)
@@ -427,7 +461,14 @@ async def _receive_once(identity, parent, pipe, recovery):
             stage = "device_close"
             diagnostic("begin", reason)
             try:
+                if keep_alive_task is not None:
+                    await finish_cleanup(keep_alive_task, cancel=True)
                 device.close()
+            except PendingCleanup as error:
+                native_pending = True
+                unsettled_tasks.append(error.task)
+                cleanup_ok = False
+                diagnostic("failed", "cleanup_unconfirmed")
             except Exception:
                 cleanup_ok = False
                 diagnostic("failed", "cleanup_failed")

@@ -123,7 +123,8 @@ class ReceiverRecoveryTests(unittest.IsolatedAsyncioTestCase):
         def voice_factory(*args, **kwargs):
             return NS(open=mock.AsyncMock(), retry_ready=lambda: False, tick=mock.AsyncMock(),
                       stop=mock.Mock(), hardware_stopped=True, close=mock.AsyncMock(),
-                      note_activity=mock.Mock(), cancel_input=mock.Mock(), host=mock.Mock())
+                      note_activity=mock.Mock(), cancel_input=mock.Mock(), host=mock.Mock(),
+                      gate=NS(state="idle"), available=True, reconnected=mock.Mock())
 
         def host_factory():
             def stop():
@@ -291,6 +292,45 @@ class ReceiverRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.devices[0].close.call_count, 1)
         self.assertEqual(self.launch.call_count, 1)
 
+    async def test_radio_ambiguous_with_active_voice_subscription_recovers_in_same_worker(self):
+        from ovb_rc003.chromecast_device_windows import SelectedDevice
+
+        real_device = SelectedDevice("a" * 64)
+        err = OSError("E_UNEXPECTED")
+        err.winerror = -2147418113
+        chars = [
+            NS(attribute_handle=handle, remove_value_changed=mock.Mock(),
+               write_client_characteristic_configuration_descriptor_async=mock.AsyncMock(side_effect=err))
+            for handle in (0x53, 0x56)
+        ]
+        svc = NS(attribute_handle=0x50, close=mock.Mock())
+        sess = NS(maintain_connection=True, close=mock.Mock())
+        native = NS(connection_status=1, close=mock.Mock(),
+                    device_access_information=NS(current_status=1))
+        real_device.device = native
+        real_device._voice_tokens = [(c, object()) for c in chars]
+        real_device._voice_subscribed = list(chars)
+        real_device._voice_services = [svc]
+        real_device.voice_service = svc
+        real_device.voice_session = sess
+
+        old = self.owner.client.identity.generation
+        self.devices[0].close_voice = real_device.close_voice
+        self.devices[0].close = mock.Mock(side_effect=real_device.close)
+        real_device.changed.set()
+        self.devices[0].changed.set()
+        await self.until(lambda: self.owner.client.identity.generation != old and self.owner.client.ready.is_set())
+        self.assertTrue(any(f["type"] == "retry" and f["reason"] == "radio_ambiguous" for f in self.frames))
+        self.assertFalse(real_device._voice_cleanup_failed)
+        self.assertEqual(self.devices[0].close.call_count, 1)
+        svc.close.assert_called_once()
+        sess.close.assert_called_once()
+        native.close.assert_called_once()
+        for c in chars:
+            c.remove_value_changed.assert_called_once()
+            c.write_client_characteristic_configuration_descriptor_async.assert_not_called()
+        self.assertEqual(self.launch.call_count, 1)
+
     async def test_repeated_failures_exhaust_fixed_budget(self):
         self.fail_every_tap = True
         await self.until(lambda: self.owner.client.finished.is_set())
@@ -320,6 +360,35 @@ class ReceiverRecoveryTests(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: self.owner.client.finished.is_set())
         self.assertEqual(len(self.taps), 1)
         self.assertFalse(any(f["type"] == "retry" for f in self.frames))
+
+    async def test_shutdown_awaits_cancelled_keep_alive_before_device_close(self):
+        order = []
+        started = asyncio.Event()
+
+        async def slow_keep_alive():
+            started.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.05)
+                order.append("keep_alive_settled")
+                raise
+
+        def record_close():
+            order.append("device_close")
+
+        with mock.patch.object(worker, "KEEP_ALIVE_SECONDS", 0.01):
+            # Trigger a fresh worker cycle so next_keep_alive uses the patched 0.01s window.
+            self.report("0300000000000000", stale=True)
+            await self.until(lambda: len(self.devices) >= 2 and self.owner.client.ready.is_set())
+            self.devices[-1].keep_alive = slow_keep_alive
+            self.devices[-1].close = mock.Mock(side_effect=record_close)
+            await self.until(lambda: started.is_set())
+            active_client = self.owner.client
+            self.owner.stopping.set()
+            active_client.cancel.set()
+            await self.until(lambda: active_client.finished.is_set())
+        self.assertEqual(order, ["keep_alive_settled", "device_close"])
 
     async def test_parent_detected_delayed_event_requests_worker_recovery(self):
         old = self.owner.client.identity.generation
